@@ -5,18 +5,16 @@ import (
 	"fmt"
 	"net/http"
 	"github.com/dgraph-io/ristretto"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"context"
+
 
 )
 
-// In memory cache to be replaced by ristretto
-// var (
-// 	store = make(map[string]string)
-// 	mu sync.RWMutex
-// )
 
 // POST
 // /set
-func SetHandler(w http.ResponseWriter, r *http.Request, cache *ristretto.Cache){
+func SetHandler(w http.ResponseWriter, r *http.Request, cache *ristretto.Cache, db *pgxpool.Pool){
 	var body struct{
 		Key string `json:"key"`
 		Value string `json:"value"`
@@ -32,9 +30,20 @@ func SetHandler(w http.ResponseWriter, r *http.Request, cache *ristretto.Cache){
 		return
 	}
 
+
+	// insert into DB
+	_, err := db.Exec(r.Context(),
+		"INSERT INTO kv_store (key, value) VALUES ($1, $2) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+		body.Key, body.Value,
+	)
+	if err != nil {
+		http.Error(w, "failed to write to DB", http.StatusInternalServerError)
+		return
+	}
 	
-	// store[body.Key] = body.Value
 	cache.Set(body.Key, body.Value, 1); cache.Wait()
+
+
 	
 
 	w.Header().Set("Content-Type", "application/json")
@@ -47,7 +56,7 @@ func SetHandler(w http.ResponseWriter, r *http.Request, cache *ristretto.Cache){
 
 // GET
 // /get
-func GetHandler(w http.ResponseWriter, r *http.Request, cache *ristretto.Cache){
+func GetHandler(w http.ResponseWriter, r *http.Request, cache *ristretto.Cache, db *pgxpool.Pool){
 	
 	if r.Method != http.MethodGet {
         http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -60,9 +69,17 @@ func GetHandler(w http.ResponseWriter, r *http.Request, cache *ristretto.Cache){
 	
 	w.Header().Set("Content-Type", "application/json")
 	if !found {
-		http.Error(w, fmt.Sprintf("key `%s` not found", key), http.StatusNotFound)
-		return
-	}
+    var dbVal string
+    err := db.QueryRow(r.Context(), "SELECT value FROM kv_store WHERE key=$1", key).Scan(&dbVal)
+    if err != nil {
+        http.Error(w, fmt.Sprintf("key `%s` not found", key), http.StatusNotFound)
+        return
+    }
+    // populate cache for next time
+    cache.Set(key, dbVal, 1)
+    cache.Wait()
+    val = dbVal
+}
 	json.NewEncoder(w).Encode(map[string]string{
 		"key": key,
 		"value": val.(string),
@@ -72,7 +89,7 @@ func GetHandler(w http.ResponseWriter, r *http.Request, cache *ristretto.Cache){
 
 // PUT 
 // /update 
-func UpdateHandler(w http.ResponseWriter, r *http.Request, cache *ristretto.Cache) {
+func UpdateHandler(w http.ResponseWriter, r *http.Request, cache *ristretto.Cache, db *pgxpool.Pool) {
 	if r.Method != http.MethodPut {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
@@ -88,12 +105,32 @@ func UpdateHandler(w http.ResponseWriter, r *http.Request, cache *ristretto.Cach
 		return
 	}
 
+	// check db
+	var exists bool
+	err := db.QueryRow(context.Background(),
+		"SELECT EXISTS(SELECT 1 FROM kv_store WHERE key=$1)", body.Key).Scan(&exists)
+	if err != nil {
+		http.Error(w, fmt.Sprintf("DB error: %v", err), http.StatusInternalServerError)
+		return
+	}
 	
-	if _, found := cache.Get(body.Key); !found {
-		
+	if !exists {
 		http.Error(w, fmt.Sprintf("key '%s' not found", body.Key), http.StatusNotFound)
 		return
 	}
+	// update db
+	_, err = db.Exec(context.Background(),
+		"UPDATE kv_store SET value=$1 WHERE key=$2", body.Value, body.Key)
+	if err != nil {
+		http.Error(w, fmt.Sprintf("failed to update DB: %v", err), http.StatusInternalServerError)
+		return
+	}
+
+	// if _, found := cache.Get(body.Key); !found {
+		
+	// 	http.Error(w, fmt.Sprintf("key '%s' not found", body.Key), http.StatusNotFound)
+	// 	return
+	// }
 	// store[body.Key] = body.Value
 	cache.Set(body.Key, body.Value, 1); cache.Wait()
 	
@@ -107,7 +144,7 @@ func UpdateHandler(w http.ResponseWriter, r *http.Request, cache *ristretto.Cach
 
 // DELETE 
 // /delete 
-func DeleteHandler(w http.ResponseWriter, r *http.Request, cache *ristretto.Cache) {
+func DeleteHandler(w http.ResponseWriter, r *http.Request, cache *ristretto.Cache, db *pgxpool.Pool) {
 	if r.Method != http.MethodDelete {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
@@ -118,15 +155,29 @@ func DeleteHandler(w http.ResponseWriter, r *http.Request, cache *ristretto.Cach
 		http.Error(w, "missing key parameter", http.StatusBadRequest)
 		return
 	}
-
-	
-	if _, found := cache.Get(key); !found {
-		
+	// check db
+	var exists bool
+	err := db.QueryRow(context.Background(),
+		"SELECT EXISTS(SELECT 1 FROM kv_store WHERE key=$1)", key).Scan(&exists)
+	if err != nil {
+		http.Error(w, fmt.Sprintf("DB error: %v", err), http.StatusInternalServerError)
+		return
+	}
+	if !exists {
 		http.Error(w, fmt.Sprintf("key '%s' not found", key), http.StatusNotFound)
 		return
 	}
-	// delete(store, key)
-	cache.Del(key)
+	// del from db
+	_, err = db.Exec(context.Background(),
+		"DELETE FROM kv_store WHERE key=$1", key)
+	if err != nil {
+		http.Error(w, fmt.Sprintf("failed to delete from DB: %v", err), http.StatusInternalServerError)
+		return
+	}
+
+	if _, found := cache.Get(key); found {
+    cache.Del(key)
+	}
 	
 
 	w.Header().Set("Content-Type", "application/json")

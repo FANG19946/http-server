@@ -1,13 +1,23 @@
 package main
 
 import (
+	"context"
 	"http-server/handlers"
 	"log"
 	"net/http"
+	"os"
+	"fmt"
+	
+	"github.com/joho/godotenv"
 	"github.com/dgraph-io/ristretto"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-var cache *ristretto.Cache
+var (
+	cache *ristretto.Cache
+	db *pgxpool.Pool
+)
+
 
 func initCache() {
 	var err error
@@ -21,21 +31,42 @@ func initCache() {
 	}
 }
 
+func initDB() {
+	var err error
+	db_access := os.Getenv("DB_ACCESS")
+	connStr := fmt.Sprintf("postgres://postgres:%s@localhost:5432/kvdb",db_access)
+	db, err = pgxpool.New(context.Background(), connStr)
+	if err != nil {
+		log.Fatalf("Unable to connect to database: %v", err)
+	}
+	err = db.Ping(context.Background())
+	if err != nil {
+		log.Fatalf("Database connection test failed: %v", err)
+	}
+
+	log.Println("Successfully connected to PostgreSQL!")
+}
 
 func main(){
-	initCache()
+	err := godotenv.Load()
+    if err != nil {
+        log.Fatalf("Error loading .env file: %v", err)
+    }
 
+	initCache()
+	initDB()
+	
 	http.HandleFunc("/set", func(w http.ResponseWriter, r *http.Request) {
-		handlers.SetHandler(w, r, cache)
+		handlers.SetHandler(w, r, cache, db)
 	})
 	http.HandleFunc("/get", func(w http.ResponseWriter, r *http.Request) {
-		handlers.GetHandler(w, r, cache)
+		handlers.GetHandler(w, r, cache, db)
 	})
 	http.HandleFunc("/update", func(w http.ResponseWriter, r *http.Request) {
-		handlers.UpdateHandler(w, r, cache)
+		handlers.UpdateHandler(w, r, cache, db)
 	})
 	http.HandleFunc("/delete", func(w http.ResponseWriter, r *http.Request) {
-		handlers.DeleteHandler(w, r, cache)
+		handlers.DeleteHandler(w, r, cache, db)
 	})
 
 
