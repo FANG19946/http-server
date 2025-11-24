@@ -70,14 +70,18 @@ func GetHandler(w http.ResponseWriter, r *http.Request, cache *ristretto.Cache, 
 	w.Header().Set("Content-Type", "application/json")
 	if !found {
     var dbVal string
+	// fmt.Printf("[CACHE MISS] Key: %s\n", key)
     err := db.QueryRow(r.Context(), "SELECT value FROM kv_store WHERE key=$1", key).Scan(&dbVal)
     if err != nil {
+		// fmt.Printf("[DB MISS] Key: %s not found in DB\n", key)
         http.Error(w, fmt.Sprintf("key `%s` not found", key), http.StatusNotFound)
         return
     }
     // populate cache for next time
+	//  fmt.Printf("[CACHE POPULATE] Key: %s -> %s\n", key, dbVal)
     cache.Set(key, dbVal, 1)
     cache.Wait()
+	fmt.Printf("[CACHE POPULATE] Key: %s -> %v\n", key, dbVal)
     val = dbVal
 }
 	json.NewEncoder(w).Encode(map[string]string{
